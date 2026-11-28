@@ -1,0 +1,74 @@
+<?php
+
+declare(strict_types=1);
+
+require __DIR__.'/vendor/autoload.php';
+
+use Egensolve\Realtime\Contracts\EnvelopeValidator;
+use Egensolve\Realtime\LaravelOutbox\Domain\ErrorCategory;
+use Egensolve\Realtime\LaravelOutbox\Domain\OutboxIdentityConflict;
+use Egensolve\Realtime\LaravelOutbox\Models\OutboxRecord;
+use Egensolve\Realtime\LaravelOutbox\Recorder\OutboxRecorder;
+use Egensolve\Realtime\LaravelOutbox\Recorder\PublishNudgeJob;
+use Egensolve\Realtime\LaravelOutbox\Repository\OutboxRepository;
+use Egensolve\Realtime\LaravelOutbox\Testing\FakeTransport;
+use Egensolve\Realtime\LaravelOutbox\Transport\PublicationClientPublisher;
+use Egensolve\Realtime\LaravelOutbox\Worker\OutboxPublisher;
+use Illuminate\Bus\Dispatcher;
+use Illuminate\Config\Repository;
+use Illuminate\Container\Container;
+use Illuminate\Database\Capsule\Manager;
+use Illuminate\Support\Facades\Facade;
+
+function verify(bool $condition): void
+{
+    if (!$condition) {
+        throw new RuntimeException('Installed outbox consumer check failed.');
+    }
+}
+
+$app = new Container();
+Container::setInstance($app);
+$app->instance('config', new Repository(['realtime-outbox' => ['table' => 'ers_realtime_outbox']]));
+$database = new Manager($app);
+$database->addConnection(['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => '']);
+$database->setAsGlobal();
+$database->bootEloquent();
+$app->instance('db', $database->getDatabaseManager());
+Facade::setFacadeApplication($app);
+$migration = require __DIR__.'/vendor/egensolve/realtime-events-laravel/database/migrations/2026_08_06_000000_create_realtime_outbox_table.php';
+$migration->up();
+$bus = new Dispatcher($app);
+$recorder = new OutboxRecorder($bus, false, null, 'realtime-outbox');
+$envelope = EnvelopeValidator::parse(json_encode([
+    'version' => 1, 'id' => '01K3K7QH0F8W2Y7X4M6N9P1R3T', 'kind' => 'durable',
+    'domain' => 'demo', 'type' => 'demo.changed', 'tenant' => 'example',
+    'occurred_at' => '2026-08-27T00:00:00.000Z',
+    'recovery' => ['scope' => 'demo', 'cursor' => 'synthetic'], 'payload' => [],
+], JSON_THROW_ON_ERROR));
+$channels = ['private-v1.tenants.example.accounts.user.example'];
+$database->getConnection()->beginTransaction();
+$recorder->recordAfterCommit($envelope, $channels);
+$database->getConnection()->rollBack();
+verify(OutboxRecord::query()->count() === 0);
+$record = $recorder->record($envelope, $channels);
+verify($recorder->record($envelope, $channels)->id === $record->id);
+try {
+    $recorder->record($envelope, ['private-v1.tenants.example.accounts.user.other']);
+    throw new RuntimeException('Expected immutable identity rejection.');
+} catch (OutboxIdentityConflict) {
+}
+$transport = new FakeTransport();
+$transport->failNextPublish($envelope->id, ErrorCategory::TransientNetwork);
+$worker = new OutboxPublisher(new OutboxRepository($database->getConnection()), $transport, 1, 30, 0, 0, 3);
+verify($worker->runBatch() === 1);
+verify($worker->runBatch() === 1);
+verify($transport->callCount() === 2);
+verify($record->fresh()->status->value === 'published');
+new PublishNudgeJob();
+PublicationClientPublisher::fromConfig([
+    'base_url' => 'https://ers.example', 'app_key' => 'synthetic-key',
+    'app_secret' => str_repeat('x', 32), 'timeout_seconds' => 1,
+]);
+$migration->down();
+echo "Installed Laravel outbox consumer passed.\n";
